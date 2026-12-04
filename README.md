@@ -321,7 +321,7 @@ Laravel Go has no LLM client of its own, but it has what one needs: its HTTP cli
 
 ## Contributing
 
-Contributions are welcome, from bug reports to the parts of Prism that aren't ported yet. If you use the package and miss something, open an issue or send a pull request. Run `go test -race ./...`, `go vet ./...` and `staticcheck ./...` before sending one.
+Contributions are welcome, from bug reports to the parts of Prism that aren't ported yet. If you use the package and miss something, open an issue or send a pull request. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to run the checks.
 
 ## License
 
