@@ -242,3 +242,23 @@ func (m Media) dataURL() string {
 
 	return "data:" + m.MimeType + ";base64," + m.base64Data()
 }
+
+// checkMediaURLs returns ErrUnsupported for the first media URL in the
+// turn's messages that readable refuses, so a provider that can't fetch
+// arbitrary URLs fails before the request instead of answering without the
+// file.
+func checkMediaURLs(t *turn, provider Provider, readable func(url string) bool) error {
+	for _, m := range t.messages {
+		user, ok := m.(UserMessage)
+		if !ok {
+			continue
+		}
+		for _, media := range user.Media {
+			if media.URL != "" && len(media.Data) == 0 && !readable(media.URL) {
+				return fmt.Errorf("%w: %s can't fetch media from %s; send the bytes instead", ErrUnsupported, provider, media.URL)
+			}
+		}
+	}
+
+	return nil
+}

@@ -147,6 +147,10 @@ type StepFinishEvent struct {
 	EventBase
 	FinishReason FinishReason `json:"finish_reason"`
 	Usage        *Usage       `json:"usage"`
+	// AdditionalContent is the step's provider state, such as Anthropic's
+	// signed thinking blocks, which [StreamedMessages] keeps so the
+	// provider accepts the conversation back. It isn't sent to browsers.
+	AdditionalContent map[string]any `json:"-"`
 }
 
 // StreamEndEvent ends the stream, with the usage of every step.
@@ -312,7 +316,7 @@ func runStream(ctx context.Context, d driver, req Request, emit func(StreamEvent
 			return err
 		}
 		usage := step.Usage
-		if err := emit(StepFinishEvent{EventBase: em.base(), FinishReason: step.FinishReason, Usage: &usage}); err != nil {
+		if err := emit(StepFinishEvent{EventBase: em.base(), FinishReason: step.FinishReason, Usage: &usage, AdditionalContent: step.AdditionalContent}); err != nil {
 			return err
 		}
 		if !next {

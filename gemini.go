@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"go.laravel.com/httpclient"
@@ -109,6 +110,31 @@ func (g *gemini) body(t *turn) map[string]any {
 	return body
 }
 
+// geminiReadable reports whether Gemini fetches a fileUri itself: files
+// uploaded to its Files API, Cloud Storage objects and YouTube videos. Any
+// other URL is refused rather than sent, as Gemini rejects it.
+func geminiReadable(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	switch u.Scheme {
+	case "gs":
+		return u.Host != ""
+	case "https", "http":
+	default:
+		return false
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be":
+		return true
+	case "generativelanguage.googleapis.com":
+		return strings.Contains(u.Path, "/files/")
+	}
+
+	return false
+}
+
 func geminiContent(m Message) map[string]any {
 	switch m := m.(type) {
 	case UserMessage:
@@ -169,6 +195,12 @@ type geminiResponse struct {
 	PromptFeedback *struct {
 		BlockReason string `json:"blockReason"`
 	} `json:"promptFeedback"`
+	// Error is set when a stream fails after it started.
+	Error *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Status  string `json:"status"`
+	} `json:"error"`
 	UsageMetadata *struct {
 		PromptTokenCount        int  `json:"promptTokenCount"`
 		CandidatesTokenCount    int  `json:"candidatesTokenCount"`
@@ -266,6 +298,9 @@ func (g *gemini) path(model, method string) string {
 
 func (g *gemini) generate(ctx context.Context, t *turn) (*stepResult, error) {
 	h := g.setup()
+	if err := checkMediaURLs(t, h.provider, geminiReadable); err != nil {
+		return nil, err
+	}
 	res, err := h.post(ctx, g.path(t.req.Model, "generateContent"), g.body(t))
 	if err != nil {
 		return nil, err
@@ -310,6 +345,9 @@ func geminiAdditional(parts geminiParts) map[string]any {
 
 func (g *gemini) stream(ctx context.Context, t *turn, s *streamer) (*stepResult, error) {
 	h := g.setup()
+	if err := checkMediaURLs(t, h.provider, geminiReadable); err != nil {
+		return nil, err
+	}
 	res, err := h.stream(ctx, g.path(t.req.Model, "streamGenerateContent")+"?alt=sse", g.body(t))
 	if err != nil {
 		return nil, err
@@ -329,6 +367,16 @@ func (g *gemini) stream(ctx context.Context, t *turn, s *streamer) (*stepResult,
 		var chunk geminiResponse
 		if err := json.Unmarshal([]byte(event.Data), &chunk); err != nil {
 			return nil, &StreamDecodeError{Provider: h.provider, Err: err}
+		}
+		if e := chunk.Error; e != nil {
+			if e.Status == "RESOURCE_EXHAUSTED" {
+				return nil, h.streamError(ctx, "rate_limit", e.Message)
+			}
+			if err := s.failure(e.Status, redact(e.Message, h.cfg.APIKey)); err != nil {
+				return nil, err
+			}
+			reason = "error"
+			break
 		}
 		if chunk.ResponseID != "" {
 			id = chunk.ResponseID
@@ -361,14 +409,14 @@ func (g *gemini) stream(ctx context.Context, t *turn, s *streamer) (*stepResult,
 		}
 	}
 
+	if reason == "" {
+		return nil, fmt.Errorf("%w: %s sent no finish reason", ErrIncompleteStream, h.provider)
+	}
 	all.text = s.fullText.String()
 	out.toolCalls = all.calls
 	out.finish = geminiFinish(reason, len(all.calls) > 0)
-	if reason == "" {
-		out.finish = FinishStop
-		if len(all.calls) > 0 {
-			out.finish = FinishToolCalls
-		}
+	if reason == "error" {
+		out.finish = FinishError
 	}
 	out.additional = geminiAdditional(geminiParts{thinking: all.thinking, raw: mergeTextParts(all.raw)})
 	out.meta = h.meta(ctx, res.Header, id, model)

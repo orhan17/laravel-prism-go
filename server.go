@@ -79,38 +79,64 @@ func (s *server) chat(r *web.Request) *web.Response {
 		"choices": []any{map[string]any{
 			"index":         0,
 			"message":       map[string]any{"role": "assistant", "content": res.Text},
-			"finish_reason": "stop",
+			"finish_reason": openAIFinish(res.FinishReason),
 		}},
 	})
 }
 
+// openAIFinish names a finish reason as OpenAI's chat API does.
+func openAIFinish(reason FinishReason) string {
+	switch reason {
+	case FinishLength:
+		return "length"
+	case FinishToolCalls:
+		return "tool_calls"
+	case FinishContentFilter, FinishRefusal:
+		return "content_filter"
+	}
+
+	return "stop"
+}
+
 func (s *server) stream(r *web.Request, pending *PendingRequest, model string) *web.Response {
 	return web.Stream(func(w io.Writer) error {
-		for event, err := range pending.AsStream(r) {
-			if err != nil {
-				r.Report(err)
-				payload, _ := json.Marshal(map[string]any{"error": map[string]any{"message": clientError(err)["message"]}})
-				_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
-				break
-			}
-			delta, ok := event.(TextDeltaEvent)
-			if !ok {
-				continue
-			}
+		chunk := func(id string, created int64, delta map[string]any, finish any) error {
 			payload, err := json.Marshal(map[string]any{
-				"id":      delta.ID,
+				"id":      id,
 				"object":  "chat.completion.chunk",
-				"created": delta.Timestamp,
+				"created": created,
 				"model":   model,
-				"choices": []any{map[string]any{
-					"index": 0,
-					"delta": map[string]any{"role": "assistant", "content": delta.Delta},
-				}},
+				"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}},
 			})
 			if err != nil {
 				return err
 			}
-			if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+			_, err = fmt.Fprintf(w, "data: %s\n\n", payload)
+			return err
+		}
+		fail := func(kind, message string) {
+			payload, _ := json.Marshal(map[string]any{"error": map[string]any{"message": message, "type": kind}})
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
+		}
+	read:
+		for event, err := range pending.AsStream(r) {
+			if err != nil {
+				r.Report(err)
+				e := clientError(err)
+				fail(e["error_type"].(string), e["message"].(string))
+				break
+			}
+			switch e := event.(type) {
+			case TextDeltaEvent:
+				err = chunk(e.ID, e.Timestamp, map[string]any{"role": "assistant", "content": e.Delta}, nil)
+			case ErrorEvent:
+				reportProviderError(r.Report, e)
+				fail("error", publicMessage)
+				break read
+			case StreamEndEvent:
+				err = chunk(e.ID, e.Timestamp, map[string]any{}, openAIFinish(e.FinishReason))
+			}
+			if err != nil {
 				return err
 			}
 		}

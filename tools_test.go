@@ -198,13 +198,13 @@ func TestTypedTools(t *testing.T) {
 	_, err = prism.Text().Using(prism.Groq, "m").WithTools(weather).WithMaxSteps(2).WithPrompt("?").AsText(client.Context())
 	noError(t, err)
 
-	equal(t, "calls", len(got), 2)
+	equal(t, "calls", len(got), 1)
 	equal(t, "units", *got[0].Units, "c")
-	equal(t, "empty arguments", got[1].City, "")
 	results := toolResults(t, http, 1)
 	equal(t, "ok", results[0], "sunny in Baku")
 	equal(t, "unknown field", strings.HasPrefix(results[1], "Parameter validation error: Unknown parameters."), true)
 	equal(t, "type", strings.HasPrefix(results[2], "Parameter validation error: Type mismatch."), true)
+	equal(t, "empty arguments", strings.HasPrefix(results[3], "Parameter validation error: Missing required parameters."), true)
 
 	def := path(sent(t, http, 0), "tools", 0, "function", "parameters")
 	equal(t, "required", path(def, "required", 0), any("city"))

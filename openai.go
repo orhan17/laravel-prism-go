@@ -1,8 +1,10 @@
 package prism
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"strings"
 
@@ -87,17 +89,13 @@ func (o *openAI) body(t *turn) map[string]any {
 	if t.structured {
 		format := map[string]any{"type": "json_object"}
 		if !t.jsonMode {
-			strict := true
-			if schemaOpts, ok := req.ProviderOptions["schema"].(map[string]any); ok {
-				if s, ok := schemaOpts["strict"].(bool); ok {
-					strict = s
-				}
-			}
 			format = map[string]any{
 				"type":   "json_schema",
 				"name":   schemaName(req.Schema),
 				"schema": req.Schema.JSONSchema(),
-				"strict": strict,
+			}
+			if strict, ok := strictSchema(req.ProviderOptions); ok {
+				format["strict"] = strict
 			}
 		}
 		text, _ := body["text"].(map[string]any)
@@ -390,7 +388,8 @@ func (o *openAI) stream(ctx context.Context, t *turn, s *streamer) (*stepResult,
 	defer res.Body.Close()
 
 	var final *openAIResponse
-	names := map[string]string{}
+	type call struct{ id, name string }
+	calls := map[string]call{}
 	for event, err := range httpclient.Events(res.Body) {
 		if err != nil {
 			return nil, err
@@ -417,10 +416,11 @@ func (o *openAI) stream(ctx context.Context, t *turn, s *streamer) (*stepResult,
 			err = s.thinking(chunk.Delta)
 		case "response.output_item.added":
 			if chunk.Item.Type == "function_call" {
-				names[chunk.Item.ID] = chunk.Item.Name
+				calls[chunk.Item.ID] = call{id: cmp.Or(chunk.Item.CallID, chunk.Item.ID), name: chunk.Item.Name}
 			}
 		case "response.function_call_arguments.delta":
-			err = s.toolCallDelta(chunk.ItemID, names[chunk.ItemID], chunk.Delta)
+			c := calls[chunk.ItemID]
+			err = s.toolCallDelta(cmp.Or(c.id, chunk.ItemID), c.name, chunk.Delta)
 		case "response.completed", "response.incomplete", "response.failed":
 			final = chunk.Response
 			if chunk.Type == "response.failed" && final != nil && final.Error != nil {
@@ -434,11 +434,11 @@ func (o *openAI) stream(ctx context.Context, t *turn, s *streamer) (*stepResult,
 		}
 	}
 
-	out := &stepResult{finish: FinishStop}
-	if final != nil {
-		out = final.parse()
-		out.meta = h.meta(ctx, res.Header, final.ID, final.Model)
+	if final == nil {
+		return nil, fmt.Errorf("%w: %s sent no response.completed event", ErrIncompleteStream, h.provider)
 	}
+	out := final.parse()
+	out.meta = h.meta(ctx, res.Header, final.ID, final.Model)
 	out.text = s.fullText.String()
 	if err := s.emitToolCalls(out.toolCalls, out.finish); err != nil {
 		return nil, err

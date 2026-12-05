@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"runtime/debug"
 	"strings"
 
@@ -23,14 +24,28 @@ type ToolCall struct {
 }
 
 // Args returns the decoded arguments, or an empty map when they aren't a
-// JSON object.
+// JSON object. Numbers are [json.Number], so large IDs keep every digit.
 func (c ToolCall) Args() Arguments {
 	args := Arguments{}
 	if strings.TrimSpace(c.Arguments) != "" {
-		_ = json.Unmarshal([]byte(c.Arguments), &args)
+		_ = decodeArguments(c.Arguments, &args)
 	}
 
 	return args
+}
+
+// decodeArguments decodes a JSON object, keeping numbers as json.Number.
+func decodeArguments(raw string, args *Arguments) error {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(args); err != nil {
+		return err
+	}
+	if dec.More() {
+		return errors.New("invalid character after the arguments object")
+	}
+
+	return nil
 }
 
 // ToolResult is what a tool returned for a call.
@@ -62,7 +77,9 @@ type ToolOutput struct {
 	Artifacts []Artifact
 }
 
-// Arguments are a tool call's decoded arguments.
+// Arguments are a tool call's decoded arguments. A number the model sent is
+// a [json.Number]: read it with Int or Float, which also take float64 and
+// int values from Arguments built by hand.
 type Arguments map[string]any
 
 // String returns the string argument name, or "".
@@ -74,13 +91,37 @@ func (a Arguments) String(name string) string {
 
 // Float returns the number argument name, or 0.
 func (a Arguments) Float(name string) float64 {
-	f, _ := a[name].(float64)
+	switch v := a[name].(type) {
+	case json.Number:
+		f, _ := v.Float64()
+		return f
+	case float64:
+		return v
+	case int:
+		return float64(v)
+	case int64:
+		return float64(v)
+	}
 
-	return f
+	return 0
 }
 
-// Int returns the number argument name as an int, or 0.
-func (a Arguments) Int(name string) int { return int(a.Float(name)) }
+// Int returns the number argument name as an int, or 0. A fraction is
+// truncated.
+func (a Arguments) Int(name string) int {
+	switch v := a[name].(type) {
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return int(n)
+		}
+	case int:
+		return v
+	case int64:
+		return int(v)
+	}
+
+	return int(a.Float(name))
+}
 
 // Bool returns the boolean argument name, or false.
 func (a Arguments) Bool(name string) bool {
@@ -137,6 +178,9 @@ func ToolFor[T any](name, description string, fn func(ctx context.Context, args 
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&args); err != nil {
 			return ToolOutput{}, &validationError{kind: validationKind(err), err: err}
+		}
+		if err := missingRequired(raw, t.required); err != nil {
+			return ToolOutput{}, err
 		}
 		if fn == nil {
 			return ToolOutput{}, fmt.Errorf("the tool %q has no handler", name)
@@ -235,7 +279,7 @@ func (t *Tool) UsingOutput(fn func(ctx context.Context, args Arguments) (ToolOut
 		args := Arguments{}
 		raw := strings.TrimSpace(call.Arguments)
 		if raw != "" {
-			if err := json.Unmarshal([]byte(raw), &args); err != nil {
+			if err := decodeArguments(raw, &args); err != nil {
 				return ToolOutput{}, &validationError{kind: "Invalid parameters", err: err}
 			}
 		}
@@ -331,6 +375,22 @@ func validationKind(err error) string {
 	}
 }
 
+// missingRequired returns a validation error for the first required field
+// the arguments object leaves out. Decoding alone would leave it zero.
+func missingRequired(raw string, required []string) error {
+	var present map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &present); err != nil {
+		return &validationError{kind: "Invalid parameters", err: err}
+	}
+	for _, name := range required {
+		if _, ok := present[name]; !ok {
+			return &validationError{kind: "Missing required parameters", err: fmt.Errorf("%q is missing", name)}
+		}
+	}
+
+	return nil
+}
+
 // validate checks args against the declared parameters.
 func (t *Tool) validate(args Arguments) error {
 	declared := map[string]*Schema{}
@@ -365,11 +425,25 @@ func fits(s *Schema, value any) bool {
 		_, ok := value.(string)
 		return ok
 	case "number":
-		_, ok := value.(float64)
-		return ok
+		switch value.(type) {
+		case json.Number, float64, int, int64:
+			return true
+		}
+		return false
 	case "integer":
-		f, ok := value.(float64)
-		return ok && f == float64(int64(f))
+		switch v := value.(type) {
+		case json.Number:
+			if _, err := v.Int64(); err == nil {
+				return true
+			}
+			f, err := v.Float64()
+			return err == nil && f == math.Trunc(f)
+		case float64:
+			return v == math.Trunc(v)
+		case int, int64:
+			return true
+		}
+		return false
 	case "boolean":
 		_, ok := value.(bool)
 		return ok

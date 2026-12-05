@@ -2,6 +2,7 @@ package prism_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -109,9 +110,10 @@ func TestOllamaStreamsNewlineDelimitedJSON(t *testing.T) {
 	equal(t, "error", last[prism.ErrorEvent](t, events).Message, "model crashed")
 	equal(t, "finish", last[prism.StreamEndEvent](t, events).FinishReason, prism.FinishError)
 
-	events, err = collect(t, client.Context(), prism.Text().Using(prism.Ollama, "llama3.2").WithPrompt("Hi"))
-	noError(t, err)
-	equal(t, "closed early", last[prism.StreamEndEvent](t, events).FinishReason, prism.FinishStop)
+	_, err = collect(t, client.Context(), prism.Text().Using(prism.Ollama, "llama3.2").WithPrompt("Hi"))
+	if !errors.Is(err, prism.ErrIncompleteStream) {
+		t.Errorf("a stream closed early = %v, want ErrIncompleteStream", err)
+	}
 
 	_, err = collect(t, client.Context(), prism.Text().Using(prism.Ollama, "llama3.2").WithPrompt("Hi"))
 	if err == nil {

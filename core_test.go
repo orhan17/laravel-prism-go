@@ -189,7 +189,7 @@ func TestAPerRequestConfigOverridesTheProvidersSettings(t *testing.T) {
 
 	req := http.Sent()[0]
 	equal(t, "key", req.Header.Get("Authorization"), "Bearer sk-other")
-	equal(t, "kept organization", req.Header.Get("OpenAI-Organization"), "org-acme")
+	equal(t, "no organization at another URL", req.Header.Get("OpenAI-Organization"), "")
 	equal(t, "header", req.Header.Get("X-Team"), "search")
 }
 

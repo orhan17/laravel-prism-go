@@ -85,8 +85,15 @@ type ProviderConfig struct {
 	Headers map[string]string
 }
 
-// merge returns c with the non-empty fields of override.
+// merge returns c with the non-empty fields of override. An override that
+// points the provider at another URL doesn't inherit the configured
+// credentials: the key, organization, project and headers are only the
+// override's own, so a tenant's endpoint never receives the application's
+// key.
 func (c ProviderConfig) merge(override ProviderConfig) ProviderConfig {
+	if override.URL != "" && strings.TrimRight(override.URL, "/") != strings.TrimRight(c.URL, "/") {
+		c.APIKey, c.Organization, c.Project, c.Headers = "", "", "", nil
+	}
 	if override.APIKey != "" {
 		c.APIKey = override.APIKey
 	}

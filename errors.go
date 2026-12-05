@@ -26,6 +26,14 @@ var (
 	ErrNoSchema = errors.New("prism: the structured request has no schema; call WithSchema")
 	// ErrToolNotFound is the error a tool call to an unknown tool gets.
 	ErrToolNotFound = errors.New("prism: tool not found")
+	// ErrIncompleteStream is returned when a provider's stream ends without
+	// its end marker, such as when a proxy cuts the connection: the answer
+	// may be cut short.
+	ErrIncompleteStream = errors.New("prism: the provider's stream ended early")
+	// ErrProviderStream matches the error that AsEventStreamResponse,
+	// AsDataStreamResponse and AsBroadcast report for an [ErrorEvent] the
+	// provider sent in the stream, with the provider's message.
+	ErrProviderStream = errors.New("prism: the provider reported an error in the stream")
 
 	// ErrRateLimited matches every [*RateLimitedError].
 	ErrRateLimited = errors.New("prism: rate limited")

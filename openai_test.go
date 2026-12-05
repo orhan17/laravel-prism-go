@@ -170,7 +170,7 @@ func TestOpenAIStructuredOutputIntoAStruct(t *testing.T) {
 	body := sent(t, http, 0)
 	equal(t, "format", path(body, "text", "format", "type"), any("json_schema"))
 	equal(t, "name", path(body, "text", "format", "name"), any("review"))
-	equal(t, "strict", path(body, "text", "format", "strict"), any(true))
+	equal(t, "strict", path(body, "text", "format", "strict"), nil)
 	equal(t, "schema type", path(body, "text", "format", "schema", "type"), any("object"))
 	equal(t, "description", path(body, "text", "format", "schema", "properties", "title", "description"), any("The movie's title"))
 	equal(t, "nullable", path(body, "text", "format", "schema", "properties", "note", "type", 1), any("null"))

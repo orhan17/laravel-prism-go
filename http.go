@@ -366,6 +366,15 @@ func mergeOptions(body map[string]any, options map[string]any, skip ...string) {
 	}
 }
 
+// strictSchema is the strict flag of the "schema" provider option. Strict
+// mode makes every property required, so it's only sent when asked for.
+func strictSchema(options map[string]any) (strict, ok bool) {
+	schema, _ := options["schema"].(map[string]any)
+	strict, ok = schema["strict"].(bool)
+
+	return strict, ok
+}
+
 // optionalInt copies a count the provider may leave out.
 func optionalInt(n *int) *int {
 	if n == nil {

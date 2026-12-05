@@ -62,6 +62,8 @@ prism.Text().Using(prism.OpenAI, "gpt-4o").WithMessages(
 
 `prism.Image`, `prism.Document`, `prism.DocumentText`, `prism.Audio`, `prism.Video`, `prism.MediaFromPath` and `prism.MediaFromBase64` build the other kinds. `prism.MarshalMessages` and `prism.UnmarshalMessages` store a conversation as JSON.
 
+Not every provider fetches a URL itself. Gemini reads only YouTube videos, files from its Files API and `gs://` objects, and Ollama reads none, so they return `prism.ErrUnsupported` for any other URL before sending the request: download the file and pass its bytes instead.
+
 A builder can be a template that many requests start from, since each method returns a copy:
 
 ```go
@@ -79,7 +81,7 @@ prism.Text().Using(provider, model).
 	})
 ```
 
-`Using` and `UsingProviderConfig` take a `prism.ProviderConfig` that overrides the configured key, URL or headers for one request, such as a customer's own API key.
+`Using` and `UsingProviderConfig` take a `prism.ProviderConfig` that overrides the configured key, URL or headers for one request, such as a customer's own API key. An override with a different URL starts without the configured key, organization, project and headers, so another endpoint never receives your credentials: give it its own `APIKey`, or the request fails with `prism.ErrMissingAPIKey`.
 
 ### Tools
 
@@ -114,6 +116,10 @@ search, err := prism.ToolFor("search", "Search the docs", func(ctx context.Conte
 })
 ```
 
+A required field (one without `omitempty` or a pointer) that the model leaves out is a validation error, and the handler doesn't run.
+
+`prism.Arguments` keeps the model's numbers as `json.Number`, so large IDs keep every digit. Read them with `Int`, `Float` or `Decode` rather than a `float64` type assertion.
+
 When the model sends arguments that don't fit, or a tool returns an error or panics, the model gets a message saying so, as in Prism, and can try again. `WithoutErrorHandling` on a tool, or `WithoutToolErrorHandling` on the request, makes a failure end the request with a `*prism.ToolError` instead. `Failed` sets the message the model gets. `Concurrent` lets a tool run at the same time as the step's other concurrent tools, and `UsingOutput` returns artifacts beside the result.
 
 ### Structured output
@@ -134,6 +140,8 @@ review, res, err := prism.Generate[Review](r, prism.Structured().
 
 OpenAI, Anthropic, Gemini and Ollama get the schema in their native format. The other providers, and OpenAI's older models, get JSON mode with the schema in a system prompt. `UsingStructuredMode(prism.StructuredJSON)` or `prism.StructuredNative` picks one. On a refusal or a response cut short, `Structured` is empty and `FinishReason` says why.
 
+OpenAI's strict mode, which makes the provider follow the schema exactly, also makes every property required, so optional fields stop being optional. It is off unless you ask for it with `WithProviderOptions(map[string]any{"schema": map[string]any{"strict": true}})`, which works for OpenAI and the OpenAI-compatible providers in native mode.
+
 ### Streaming
 
 ```go
@@ -152,15 +160,19 @@ for event, err := range prism.Text().Using(prism.Anthropic, "claude-sonnet-4-5")
 
 The events are Prism's: `stream_start`, `step_start`, `text_start`, `text_delta`, `text_complete`, `thinking_start`, `thinking_delta`, `thinking_complete`, `tool_call_delta`, `tool_call`, `tool_result`, `artifact`, `error`, `step_finish` and `stream_end`. Tools run between steps as they do in `AsText`.
 
+A stream that ends without the provider's end marker, such as when a proxy cuts the connection, ends with `prism.ErrIncompleteStream` rather than a short answer that looks complete.
+
 To stream to a browser, return one of the responses from a handler:
 
 ```go
 route.Get("/chat", func(r *web.Request) *web.Response {
+	message := r.URL.Query().Get("message")
+
 	return prism.Text().
 		Using(prism.OpenAI, "gpt-4o").
-		WithPrompt(r.URL.Query().Get("message")).
+		WithPrompt(message).
 		AsEventStreamResponse(r, func(ctx context.Context, events []prism.StreamEvent) error {
-			return conversations.Append(ctx, prism.StreamedMessages(events))
+			return conversations.Append(ctx, append([]prism.Message{prism.User(message)}, prism.StreamedMessages(events)...))
 		})
 })
 ```
@@ -169,7 +181,11 @@ route.Get("/chat", func(r *web.Request) *web.Response {
 - `AsDataStreamResponse` speaks the Vercel AI SDK 5 UI message stream protocol, for `useChat`.
 - `AsBroadcast(ctx, channels)` broadcasts each event on Laravel Go's broadcasting, for a queued job.
 
-The callbacks run once the stream ends, with every event it sent. Each runs even when another fails or panics, and failures are reported. When the provider fails, the browser gets an `error` event with a generic message, never the provider's.
+The callbacks run once the stream ends, with every event it sent, even when the browser left early: their context isn't canceled with the request, so the partial conversation is still saved. Each runs even when another fails or panics, and failures are reported.
+
+`StreamedMessages` rebuilds what the model said, keeping the provider state each step needs, such as Anthropic's signed thinking blocks. The messages you sent, such as the user's prompt, aren't events, so save them yourself as above.
+
+When the provider fails, the browser and the broadcast channels get an `error` event with a generic message, never the provider's, which may name accounts or quotas. The full message is reported to the application as an error matching `prism.ErrProviderStream`, the callbacks see the original event, and `AsBroadcast` returns it.
 
 ### Embeddings
 
@@ -224,6 +240,8 @@ prism.New(func(cfg *prism.Config) {
 ```
 
 It adds `POST /prism/openai/v1/chat/completions`, streaming or not, and `GET /prism/openai/v1/models`. `cfg.Server.Prefix` moves them. The routes have no middleware but yours, such as `requireTeamToken` above checking the `Authorization` header, so without any, anyone may spend your API keys.
+
+Answers carry OpenAI's finish reasons, such as `length` for an answer cut by the token limit, and a stream ends with a chunk that has its `finish_reason`. A provider failure mid-stream becomes an OpenAI-style `error` chunk with a generic message.
 
 ## Testing
 
@@ -308,7 +326,8 @@ Laravel Go has no LLM client of its own, but it has what one needs: its HTTP cli
 - **Views:** there are no Blade views, so `withPrompt(view(...))` becomes rendering your template to a string first.
 - **Server models:** `Config.Server.Models` holds request templates where Prism registers closures. Each request starts from a copy of its template.
 - **Client options:** `withClientOptions` takes Guzzle options; here only `WithClientTimeout` and `WithClientRetry` exist.
-- **Stream errors:** the browser gets a generic message and the error type, never the provider's message, and the full error is reported to the application.
+- **Stream errors:** the browser gets a generic message and the error type, never the provider's message, and the full error is reported to the application. A stream cut off before its end marker is `ErrIncompleteStream`.
+- **Strict schemas:** OpenAI's strict mode is opt-in, as optional fields can't exist under it.
 - **Stream callbacks:** `then` callbacks receive the events, and `StreamedMessages` turns them into messages, where Prism hands over a collection of objects. One failing callback doesn't stop the others.
 - **Testing:** `prismtest` has `AssertPrompt`, `AssertCallCount`, `AssertRequest` and `AssertProviderConfig`. A faked text response doesn't run tools, as in Prism.
 

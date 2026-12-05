@@ -99,7 +99,7 @@ func TestChatStructuredModes(t *testing.T) {
 func TestChatStreamErrorsAndReasoning(t *testing.T) {
 	client := newApp(t)
 	http := fakeHTTP(client).Respond("api.deepseek.com/*", httpclienttest.NewSequence(
-		sse(`{"choices":[{"delta":{"reasoning_content":"Think"}}]}`, `{"choices":[{"delta":{"content":"Answer"}}]}`),
+		sse(`{"choices":[{"delta":{"reasoning_content":"Think"}}]}`, `{"choices":[{"delta":{"content":"Answer"}}]}`, `[DONE]`),
 		sse(`{"choices":[{"delta":{"content":"Par"}}]}`, `{"error":{"message":"Internal","type":"server_error"}}`),
 		sse(`{"error":{"message":"Slow down","code":"rate_limit_exceeded"}}`),
 		httpclienttest.Text(`{"choices":[{"message":{"content":"x","refusal":"I can't."},"finish_reason":"stop"}],
@@ -111,7 +111,7 @@ func TestChatStreamErrorsAndReasoning(t *testing.T) {
 	noError(t, err)
 	equal(t, "thinking", last[prism.ThinkingEvent](t, events).Delta, "Think")
 	equal(t, "text", text(events), "Answer")
-	equal(t, "closed connection is stop", last[prism.StreamEndEvent](t, events).FinishReason, prism.FinishStop)
+	equal(t, "[DONE] without a finish reason is stop", last[prism.StreamEndEvent](t, events).FinishReason, prism.FinishStop)
 
 	events, err = collect(t, client.Context(), req)
 	noError(t, err)

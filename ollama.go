@@ -150,6 +150,9 @@ func ollamaFinish(reason string, toolCalls bool) FinishReason {
 
 func (o *ollama) generate(ctx context.Context, t *turn) (*stepResult, error) {
 	h := o.h
+	if err := checkMediaURLs(t, h.provider, func(string) bool { return false }); err != nil {
+		return nil, err
+	}
 	res, err := h.post(ctx, "api/chat", o.body(t))
 	if err != nil {
 		return nil, err
@@ -178,6 +181,9 @@ func (o *ollama) generate(ctx context.Context, t *turn) (*stepResult, error) {
 
 func (o *ollama) stream(ctx context.Context, t *turn, s *streamer) (*stepResult, error) {
 	h := o.h
+	if err := checkMediaURLs(t, h.provider, func(string) bool { return false }); err != nil {
+		return nil, err
+	}
 	body := o.body(t)
 	body["stream"] = true
 	res, err := h.stream(ctx, "api/chat", body)
@@ -227,11 +233,12 @@ func (o *ollama) stream(ctx context.Context, t *turn, s *streamer) (*stepResult,
 		return nil, err
 	}
 
+	if !done && reason != "error" {
+		return nil, fmt.Errorf("%w: %s sent no done line", ErrIncompleteStream, h.provider)
+	}
 	out.finish = ollamaFinish(reason, len(out.toolCalls) > 0)
 	if reason == "error" {
 		out.finish = FinishError
-	} else if !done && len(out.toolCalls) == 0 {
-		out.finish = FinishStop
 	}
 	out.meta = h.meta(ctx, res.Header, "", model)
 	if err := s.emitToolCalls(out.toolCalls, out.finish); err != nil {

@@ -299,6 +299,7 @@ func (a *anthropic) stream(ctx context.Context, t *turn, s *streamer) (*stepResu
 	var id, model, stopReason string
 	var stopDetails any
 	var usage anthropicUsage
+	stopped := false
 	type block struct {
 		kind      string
 		id        string
@@ -417,6 +418,8 @@ func (a *anthropic) stream(ctx context.Context, t *turn, s *streamer) (*stepResu
 					usage.CacheReadInputTokens = u.CacheReadInputTokens
 				}
 			}
+		case "message_stop":
+			stopped = true
 		case "error":
 			if chunk.Error == nil {
 				continue
@@ -431,6 +434,9 @@ func (a *anthropic) stream(ctx context.Context, t *turn, s *streamer) (*stepResu
 		}
 	}
 
+	if stopReason == "" && !stopped {
+		return nil, fmt.Errorf("%w: %s sent no message_stop event", ErrIncompleteStream, h.provider)
+	}
 	out.finish = anthropicFinish(stopReason)
 	switch stopReason {
 	case "":

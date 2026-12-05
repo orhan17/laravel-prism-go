@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"runtime/debug"
+	"slices"
 
 	"go.laravel.com/broadcast"
 	"go.laravel.com/web"
@@ -19,7 +20,8 @@ type StreamCallback func(ctx context.Context, events []StreamEvent) error
 
 // AsEventStreamResponse streams the answer to the browser as server-sent
 // events named as Prism names them, such as text_delta and stream_end,
-// each with a JSON payload. The callbacks run once the stream ends.
+// each with a JSON payload. The callbacks run once the stream ends, even
+// when the browser left, with a context that isn't canceled.
 //
 //	route.Get("/chat", func(r *web.Request) *web.Response {
 //		return prism.Text().Using(prism.Anthropic, "claude-sonnet-4-5").
@@ -29,34 +31,39 @@ type StreamCallback func(ctx context.Context, events []StreamEvent) error
 func (p *PendingRequest) AsEventStreamResponse(r *web.Request, then ...StreamCallback) *web.Response {
 	return web.StreamEvents(func(send func(web.Event) error) error {
 		var events []StreamEvent
-		var streamErr error
+		var streamErr, sendErr error
 		for event, err := range p.AsStream(r) {
 			if err != nil {
 				streamErr = err
 				break
 			}
 			events = append(events, event)
-			payload, err := json.Marshal(event)
+			reportProviderError(r.Report, event)
+			payload, err := json.Marshal(publicEvent(event))
 			if err != nil {
-				return err
+				sendErr = err
+				break
 			}
-			if err := send(web.Event{Name: string(event.Type()), Data: json.RawMessage(payload)}); err != nil {
-				return err
+			if sendErr = send(web.Event{Name: string(event.Type()), Data: json.RawMessage(payload)}); sendErr != nil {
+				break
 			}
 		}
 		if streamErr != nil {
-			payload, _ := json.Marshal(clientError(streamErr))
-			_ = send(web.Event{Name: string(EventError), Data: json.RawMessage(payload)})
-			r.Report(streamErr)
+			if sendErr == nil {
+				payload, _ := json.Marshal(clientError(streamErr))
+				_ = send(web.Event{Name: string(EventError), Data: json.RawMessage(payload)})
+			}
+			reportStreamError(r, streamErr)
 		}
-		runCallbacks(r, r.Report, events, then)
+		runCallbacks(context.WithoutCancel(r), r.Report, events, then)
 
-		return nil
+		return sendErr
 	})
 }
 
 // AsDataStreamResponse streams the answer in the Vercel AI SDK's UI message
-// stream protocol, for the useChat hook of AI SDK 5.
+// stream protocol, for the useChat hook of AI SDK 5. The callbacks run once
+// the stream ends.
 func (p *PendingRequest) AsDataStreamResponse(r *web.Request, then ...StreamCallback) *web.Response {
 	return web.Stream(func(w io.Writer) error {
 		write := func(part map[string]any) error {
@@ -69,33 +76,45 @@ func (p *PendingRequest) AsDataStreamResponse(r *web.Request, then ...StreamCall
 		}
 
 		var events []StreamEvent
-		var streamErr error
+		var streamErr, writeErr error
+	read:
 		for event, err := range p.AsStream(r) {
 			if err != nil {
 				streamErr = err
 				break
 			}
 			events = append(events, event)
+			reportProviderError(r.Report, event)
 			for _, part := range dataParts(event) {
-				if err := write(part); err != nil {
-					return err
+				if writeErr = write(part); writeErr != nil {
+					break read
 				}
 			}
 		}
 		if streamErr != nil {
-			_ = write(map[string]any{"type": "error", "errorText": clientError(streamErr)["message"]})
-			r.Report(streamErr)
+			if writeErr == nil {
+				writeErr = write(map[string]any{"type": "error", "errorText": clientError(streamErr)["message"]})
+			}
+			reportStreamError(r, streamErr)
 		}
-		if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {
-			return err
+		if writeErr == nil {
+			_, writeErr = io.WriteString(w, "data: [DONE]\n\n")
 		}
-		runCallbacks(r, r.Report, events, then)
+		runCallbacks(context.WithoutCancel(r), r.Report, events, then)
 
-		return nil
+		return writeErr
 	}).WithHeader("Content-Type", "text/event-stream").
 		WithHeader("Cache-Control", "no-cache").
 		WithHeader("X-Accel-Buffering", "no").
 		WithHeader("x-vercel-ai-ui-message-stream", "v1")
+}
+
+// reportStreamError reports why a stream failed, unless the browser left.
+func reportStreamError(r *web.Request, err error) {
+	if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
+		return
+	}
+	r.Report(err)
 }
 
 // dataParts maps an event to the AI SDK's stream parts.
@@ -127,7 +146,7 @@ func dataParts(event StreamEvent) []map[string]any {
 	case ArtifactEvent:
 		return []map[string]any{{"type": "data-artifact", "data": e}}
 	case ErrorEvent:
-		return []map[string]any{{"type": "error", "errorText": e.Message}}
+		return []map[string]any{{"type": "error", "errorText": publicMessage}}
 	case StepFinishEvent:
 		return []map[string]any{{"type": "finish-step"}}
 	case StreamEndEvent:
@@ -139,26 +158,31 @@ func dataParts(event StreamEvent) []map[string]any {
 
 // AsBroadcast streams the answer over WebSockets: each event is broadcast
 // on the channels, named as Prism names it, such as text_delta. Run it in a
-// queued job. The callbacks run once the stream ends.
+// queued job. The callbacks run once the stream ends, even when a
+// broadcast fails. An error event goes out with a generic message, and the
+// returned error carries the provider's.
 func (p *PendingRequest) AsBroadcast(ctx context.Context, channels []broadcast.Channel, then ...StreamCallback) error {
 	if len(channels) == 0 {
 		return errors.New("prism: AsBroadcast needs at least one channel")
 	}
 	var events []StreamEvent
-	var streamErr error
+	var streamErr, sendErr error
+	var providerErrs []error
+read:
 	for event, err := range p.AsStream(ctx) {
 		if err != nil {
 			streamErr = err
 			break
 		}
 		events = append(events, event)
+		reportProviderError(func(err error) { providerErrs = append(providerErrs, err) }, event)
 		for _, channel := range channels {
-			if err := broadcast.SendNow(ctx, channel, string(event.Type()), event); err != nil {
-				return err
+			if sendErr = broadcast.SendNow(ctx, channel, string(event.Type()), publicEvent(event)); sendErr != nil {
+				break read
 			}
 		}
 	}
-	if streamErr != nil {
+	if streamErr != nil && sendErr == nil {
 		for _, channel := range channels {
 			_ = broadcast.SendNow(ctx, channel, string(EventError), clientError(streamErr))
 		}
@@ -166,7 +190,7 @@ func (p *PendingRequest) AsBroadcast(ctx context.Context, channels []broadcast.C
 	var callbackErrs []error
 	runCallbacks(ctx, func(err error) { callbackErrs = append(callbackErrs, err) }, events, then)
 
-	return errors.Join(append([]error{streamErr}, callbackErrs...)...)
+	return errors.Join(slices.Concat([]error{streamErr, sendErr}, providerErrs, callbackErrs)...)
 }
 
 // runCallbacks runs every callback, even after one fails or panics, and
@@ -189,10 +213,32 @@ func runCallbacks(ctx context.Context, report func(error), events []StreamEvent,
 	}
 }
 
+// publicMessage is what a browser learns about an error the provider sent
+// in the stream.
+const publicMessage = "The AI provider couldn't answer."
+
+// publicEvent is the event as a browser or a broadcast sees it: an error
+// event without the provider's message, which may name accounts or quotas.
+func publicEvent(event StreamEvent) StreamEvent {
+	if e, ok := event.(ErrorEvent); ok {
+		e.Message = publicMessage
+		return e
+	}
+
+	return event
+}
+
+// reportProviderError reports an error event with the provider's message.
+func reportProviderError(report func(error), event StreamEvent) {
+	if e, ok := event.(ErrorEvent); ok {
+		report(fmt.Errorf("%w: %s: %s", ErrProviderStream, e.ErrorType, e.Message))
+	}
+}
+
 // clientError is what a browser learns about a failed stream: the kind of
 // failure, not the provider's details.
 func clientError(err error) map[string]any {
-	kind, message := "error", "The AI provider couldn't answer."
+	kind, message := "error", publicMessage
 	switch {
 	case errors.Is(err, ErrRateLimited):
 		kind, message = "rate_limited", "The AI provider is rate limiting requests. Try again later."
@@ -207,21 +253,25 @@ func clientError(err error) map[string]any {
 
 // StreamedMessages rebuilds the assistant and tool result messages of a
 // stream from its events, so a callback can save a conversation that
-// WithMessages continues. Tool calls of a step that didn't end with
-// FinishToolCalls are left out, as the provider never ran them.
+// WithMessages continues. The messages the request sent, such as the user's
+// prompt, aren't events: save them yourself. Tool calls of a step that
+// didn't end with FinishToolCalls are left out, as the provider never ran
+// them. Each assistant message keeps its step's
+// [StepFinishEvent.AdditionalContent], which is lost if the events were
+// stored as JSON first.
 func StreamedMessages(events []StreamEvent) []Message {
 	var messages []Message
 	var text string
 	var thinking string
 	var calls []ToolCall
 	var results []ToolResult
-	flush := func(finish FinishReason) {
+	flush := func(finish FinishReason, additional map[string]any) {
 		if finish != FinishToolCalls {
 			calls, results = nil, nil
 		}
 		if text != "" || len(calls) > 0 {
-			msg := AssistantMessage{Content: text, ToolCalls: calls}
-			if thinking != "" {
+			msg := AssistantMessage{Content: text, ToolCalls: calls, AdditionalContent: additional}
+			if msg.AdditionalContent == nil && thinking != "" {
 				msg.AdditionalContent = map[string]any{"thinking": thinking}
 			}
 			messages = append(messages, msg)
@@ -242,11 +292,11 @@ func StreamedMessages(events []StreamEvent) []Message {
 		case ToolResultEvent:
 			results = append(results, e.ToolResult)
 		case StepFinishEvent:
-			flush(e.FinishReason)
+			flush(e.FinishReason, e.AdditionalContent)
 		}
 	}
 	if text != "" || len(calls) > 0 {
-		flush(FinishStop)
+		flush(FinishStop, nil)
 	}
 
 	return messages

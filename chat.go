@@ -54,17 +54,17 @@ func (c *chat) body(t *turn) map[string]any {
 		if t.jsonMode {
 			body["response_format"] = map[string]any{"type": "json_object"}
 		} else {
-			body["response_format"] = map[string]any{
-				"type": "json_schema",
-				"json_schema": map[string]any{
-					"name":   schemaName(req.Schema),
-					"schema": req.Schema.JSONSchema(),
-					"strict": true,
-				},
+			schema := map[string]any{
+				"name":   schemaName(req.Schema),
+				"schema": req.Schema.JSONSchema(),
 			}
+			if strict, ok := strictSchema(req.ProviderOptions); ok {
+				schema["strict"] = strict
+			}
+			body["response_format"] = map[string]any{"type": "json_schema", "json_schema": schema}
 		}
 	}
-	mergeOptions(body, req.ProviderOptions)
+	mergeOptions(body, req.ProviderOptions, "schema")
 
 	return body
 }
@@ -280,11 +280,16 @@ func (c *chat) stream(ctx context.Context, t *turn, s *streamer) (*stepResult, e
 	out := &stepResult{}
 	calls := map[int]*ToolCall{}
 	var id, model, reason string
+	done := false
 	for event, err := range httpclient.Events(res.Body) {
 		if err != nil {
 			return nil, err
 		}
-		if event.Data == "" || event.Data == "[DONE]" {
+		if event.Data == "[DONE]" {
+			done = true
+			continue
+		}
+		if event.Data == "" {
 			continue
 		}
 		var chunk struct {
@@ -372,6 +377,9 @@ func (c *chat) stream(ctx context.Context, t *turn, s *streamer) (*stepResult, e
 	sort.Ints(indexes)
 	for _, i := range indexes {
 		out.toolCalls = append(out.toolCalls, *calls[i])
+	}
+	if reason == "" && !done {
+		return nil, fmt.Errorf("%w: %s sent no finish reason", ErrIncompleteStream, h.provider)
 	}
 	out.finish = chatFinish(reason, len(out.toolCalls) > 0)
 	if reason == "" {
