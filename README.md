@@ -13,6 +13,14 @@ A port of [prism-php/prism](https://github.com/prism-php/prism) to [Laravel Go](
 
 > **Status:** early release (`v0.x`). The API may change before `v1.0.0`; breaking changes will be listed in the release notes.
 
+## Do you need this package?
+
+Laravel Go has an [AI SDK](https://laravel.com/go/docs/ai) of its own, with agents, stored conversations, tool approvals, failover, images and audio, which this package doesn't have. **For a new application, start with that.** This package is for:
+
+- **Applications that move from Prism.** The requests, stream events and test fake follow Prism's.
+- **The [Prism Server](#the-prism-server)**, which offers your prompts to OpenAI-compatible clients such as Open WebUI.
+- **More providers by name**, such as Mistral, Groq, DeepSeek, OpenRouter, Perplexity, Z.ai and Voyage AI. The AI SDK reaches OpenAI-compatible ones through `ai.OpenAICompatible`, with their URL.
+
 ## Installation
 
 ```shell
@@ -309,7 +317,7 @@ A request to a provider without a key fails with `prism.ErrMissingAPIKey` before
 
 ## Why the HTTP client and not the providers' SDKs
 
-Laravel Go has no LLM client of its own, but it has what one needs: its HTTP client reads server-sent events with `httpclient.Events`, `web.StreamEvents` streams them to browsers, and `search.Embedder` is the hook for embeddings. The package builds on those and talks to each provider's HTTP API directly, as the PHP package does, rather than pulling in the vendors' Go SDKs:
+Laravel Go has what an LLM client needs: its HTTP client reads server-sent events with `httpclient.Events`, `web.StreamEvents` streams them to browsers, and `search.Embedder` is the hook for embeddings. The package builds on those and talks to each provider's HTTP API directly, as the PHP package does, rather than pulling in the vendors' Go SDKs:
 
 - `httpclienttest` fakes every provider in your tests with one line, and the requests show up in `Sent()`.
 - Retries, timeouts and connection errors behave the same for every provider, and apps keep one set of dependencies.
